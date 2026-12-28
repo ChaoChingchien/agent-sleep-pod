@@ -20,6 +20,12 @@ jobs:
       - name: Build
         run: dotnet build AgentSleepPod.csproj -c Release --nologo
 
+      - name: Control-plane self-test (expired tasks, policy set/reload, caller identity)
+        run: dotnet run -c Release --project tests/controlplane_selftest
+
+      - name: Watchdog recovery self-test
+        run: dotnet run -c Release --project tests/watchdog_selftest
+
       - name: Publish single-file exe
         run: dotnet publish AgentSleepPod.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o publish --nologo
 

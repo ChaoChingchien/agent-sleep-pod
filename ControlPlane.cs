@@ -20,7 +20,7 @@ namespace AgentSleepPod
     /// </summary>
     public static class ControlPlane
     {
-        public const string Version = "2.0";
+        public const string Version = "2.1";
 
         private static string PipeName
         {
@@ -112,6 +112,9 @@ namespace AgentSleepPod
         {
             try
             {
+                // OS-reported caller PID (same-user pipe, cannot be spoofed by the client).
+                int callerPid = 0;
+                try { callerPid = Native.PipeClientPid(pipe.SafePipeHandle.DangerousGetHandle()); } catch { }
                 using (pipe)
                 using (var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true))
                 using (var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true })
@@ -126,7 +129,7 @@ namespace AgentSleepPod
                             writer.WriteLine(ErrorJson("BAD_REQUEST", "请求超过 1MB 上限", null));
                             break;
                         }
-                        string resp = Dispatch(line);
+                        string resp = Dispatch(line, callerPid);
                         writer.WriteLine(resp);
                     }
                 }
@@ -166,29 +169,52 @@ namespace AgentSleepPod
 
         // ---------------- policy ----------------
 
+        private static PolicyConfig ReadPolicyFile()
+        {
+            try
+            {
+                if (File.Exists(PolicyPath))
+                {
+                    var p = JsonSerializer.Deserialize<PolicyConfig>(File.ReadAllText(PolicyPath));
+                    if (p != null)
+                    {
+                        if (p.Agents == null) p.Agents = new Dictionary<string, AgentPolicy>();
+                        return p;
+                    }
+                }
+            }
+            catch { }
+            return new PolicyConfig();
+        }
+
+        private static void WritePolicyLocked()
+        {
+            Directory.CreateDirectory(ConfigStore.DataDir);
+            string tmp = PolicyPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(_policy, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tmp, PolicyPath, true);
+        }
+
         private static void LoadPolicy()
         {
             lock (_policyLock)
             {
+                _policy = ReadPolicyFile();
                 try
                 {
-                    if (File.Exists(PolicyPath))
-                    {
-                        var p = JsonSerializer.Deserialize<PolicyConfig>(File.ReadAllText(PolicyPath));
-                        if (p != null) _policy = p;
-                    }
-                }
-                catch { _policy = new PolicyConfig(); }
-                if (_policy.Agents == null) _policy.Agents = new Dictionary<string, AgentPolicy>();
-                try
-                {
-                    if (!File.Exists(PolicyPath))
-                    {
-                        Directory.CreateDirectory(ConfigStore.DataDir);
-                        File.WriteAllText(PolicyPath, JsonSerializer.Serialize(_policy, new JsonSerializerOptions { WriteIndented = true }));
-                    }
+                    if (!File.Exists(PolicyPath)) WritePolicyLocked();
                 }
                 catch { }
+            }
+        }
+
+        /// <summary>Re-reads policy.json without restarting the pod (control plane `policy reload`).</summary>
+        private static PolicyConfig ReloadPolicyFromDisk()
+        {
+            lock (_policyLock)
+            {
+                _policy = ReadPolicyFile();
+                return _policy;
             }
         }
 
@@ -204,6 +230,7 @@ namespace AgentSleepPod
                     MaxPendingTasksPerAgent = _policy.MaxPendingTasksPerAgent,
                     DefaultTaskTtlHours = _policy.DefaultTaskTtlHours,
                     MaxPayloadChars = _policy.MaxPayloadChars,
+                    VerifyAgentCaller = _policy.VerifyAgentCaller,
                     Agents = new Dictionary<string, AgentPolicy>()
                 };
                 foreach (var kv in _policy.Agents)
@@ -296,6 +323,7 @@ namespace AgentSleepPod
                 case "notify":
                 case "shutdown":
                 case "policy.set":
+                case "policy.reload":
                 case "mode.set":
                     return local ? (true, "本机用户") : (false, "仅本机用户可执行");
                 case "wake":
@@ -326,6 +354,55 @@ namespace AgentSleepPod
                 default:
                     return (false, "未知动作（默认拒绝）");
             }
+        }
+
+        // ---------------- caller identity ----------------
+
+        // Commands that never change state or only simulate a call: no identity proof required.
+        private static readonly HashSet<string> IdentityExemptCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        { "ping", "status", "perm.check", "policy.show" };
+
+        /// <summary>
+        /// A non-local actor is a self-declared name. When VerifyAgentCaller is on (default) the calling process
+        /// must sit inside the Agent it claims to be: the client PID or one of its ancestors is a member of the
+        /// claimed Agent's process group. This stops any same-user script from acting as another Agent
+        /// (reading its inbox, waking it as "itself"). Local/user actors stay trusted: same user owns the pod.
+        /// </summary>
+        private static void VerifyCallerIdentity(string actor, int callerPid)
+        {
+            if (IsLocal(actor)) return;
+            if (!GetPolicy().VerifyAgentCaller) return;
+            if (callerPid <= 0)
+                throw new ApiException("FORBIDDEN", "身份校验失败：无法确认调用方进程，非 local 调用方需经本机命名管道发起");
+            var groups = Engine.GetControlGroups();
+            var g = groups.FirstOrDefault(x => x.Key.Equals(actor, StringComparison.OrdinalIgnoreCase))
+                 ?? groups.FirstOrDefault(x => x.Label.Equals(actor, StringComparison.OrdinalIgnoreCase));
+            if (g == null)
+                throw new ApiException("FORBIDDEN", "身份校验失败：调用方声明的 Agent“" + actor + "”当前不在运行，不能以它的名义调用");
+            var groupPids = new HashSet<int>(g.Pids ?? new int[0]);
+            var all = Native.Snapshot();
+            var parentOf = new Dictionary<int, int>(all.Count);
+            foreach (var p in all) parentOf[p.Pid] = p.Ppid;
+            if (!CallerInAgentTree(callerPid, groupPids, pid => { int pp; return parentOf.TryGetValue(pid, out pp) ? pp : 0; }))
+                throw new ApiException("FORBIDDEN", "身份校验失败：调用方进程 " + callerPid + " 不属于声明的 Agent“" + g.Key + "”。请用 --actor local（本机用户），或在 policy 中设置 VerifyAgentCaller=false");
+        }
+
+        /// <summary>
+        /// Pure helper (unit-testable): true when callerPid is a member of the group or a descendant of one.
+        /// Walks the parent chain with a depth cap and cycle guard.
+        /// </summary>
+        internal static bool CallerInAgentTree(int callerPid, ICollection<int> groupPids, Func<int, int> parentOf, int maxDepth = 12)
+        {
+            if (callerPid <= 0 || groupPids == null || groupPids.Count == 0) return false;
+            int cur = callerPid;
+            for (int depth = 0; depth < maxDepth && cur > 0; depth++)
+            {
+                if (groupPids.Contains(cur)) return true;
+                int pp = parentOf(cur);
+                if (pp <= 0 || pp == cur) return false;
+                cur = pp;
+            }
+            return false;
         }
 
         // ---------------- wake rate limiting ----------------
@@ -426,16 +503,16 @@ namespace AgentSleepPod
                 now = DateTime.UtcNow;
                 if ((now - _lastPendingRefreshUtc).TotalSeconds < 5) return;
                 _lastPendingRefreshUtc = now;
-                PruneTasksLocked(now);
+                if (PruneTasksLocked(now) > 0) SaveTasksLocked();
                 RecomputePendingLocked();
             }
         }
 
-        private static void PruneTasksLocked(DateTime now)
+        private static int PruneTasksLocked(DateTime now)
         {
             // Keep the inbox bounded: drop expired/acked entries after 24h.
-            _tasks.RemoveAll(t => (!t.Acked && t.ExpiresAt <= now && (now - t.ExpiresAt).TotalHours > 24) ||
-                                  (t.Acked && t.AckedAt.HasValue && (now - t.AckedAt.Value).TotalHours > 24));
+            return _tasks.RemoveAll(t => (!t.Acked && t.ExpiresAt <= now && (now - t.ExpiresAt).TotalHours > 24) ||
+                                         (t.Acked && t.AckedAt.HasValue && (now - t.AckedAt.Value).TotalHours > 24));
         }
 
         /// <summary>Lock-free read used by the engine tick (never blocks the engine).</summary>
@@ -503,14 +580,14 @@ namespace AgentSleepPod
 
         // ---------------- audit ----------------
 
-        private static void WriteAudit(string actor, string cmd, string target, bool ok, string code, string detail)
+        private static void WriteAudit(string actor, string cmd, string target, bool ok, string code, string detail, int callerPid)
         {
             try
             {
                 Directory.CreateDirectory(ConfigStore.DataDir);
                 var fi = new FileInfo(AuditPath);
                 if (fi.Exists && fi.Length > 2 * 1024 * 1024) File.Move(AuditPath, AuditPath + ".1", true);
-                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " actor=" + Flat(actor, 80) + " cmd=" + Flat(cmd, 40) + " target=" + Flat(target, 80) + " ok=" + (ok ? "1" : "0") + " code=" + Flat(code, 40) + (string.IsNullOrEmpty(detail) ? "" : " " + Flat(detail, 400)) + "\n";
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " actor=" + Flat(actor, 80) + " cmd=" + Flat(cmd, 40) + " target=" + Flat(target, 80) + " pid=" + (callerPid > 0 ? callerPid.ToString() : "-") + " ok=" + (ok ? "1" : "0") + " code=" + Flat(code, 40) + (string.IsNullOrEmpty(detail) ? "" : " " + Flat(detail, 400)) + "\n";
                 File.AppendAllText(AuditPath, line, new UTF8Encoding(false));
             }
             catch { }
@@ -590,7 +667,173 @@ namespace AgentSleepPod
             return JsonSerializer.Serialize(o, JsonOpts);
         }
 
-        private static string Dispatch(string line)
+        // ---------------- policy helpers ----------------
+
+        private static object PolicyShowObject(string agent)
+        {
+            var p = GetPolicy();
+            if (!string.IsNullOrWhiteSpace(agent))
+            {
+                return new
+                {
+                    agent = agent,
+                    policy = FindPolicy(p, agent),
+                    globalMaxLeaseSec = p.GlobalMaxLeaseSec,
+                    globalWakePerMinute = p.GlobalWakePerMinute,
+                    maxPendingTasksPerAgent = p.MaxPendingTasksPerAgent,
+                    defaultTaskTtlHours = p.DefaultTaskTtlHours,
+                    maxPayloadChars = p.MaxPayloadChars,
+                    verifyAgentCaller = p.VerifyAgentCaller
+                };
+            }
+            return new
+            {
+                globalMaxLeaseSec = p.GlobalMaxLeaseSec,
+                globalWakePerMinute = p.GlobalWakePerMinute,
+                maxPendingTasksPerAgent = p.MaxPendingTasksPerAgent,
+                defaultTaskTtlHours = p.DefaultTaskTtlHours,
+                maxPayloadChars = p.MaxPayloadChars,
+                verifyAgentCaller = p.VerifyAgentCaller,
+                agents = p.Agents
+            };
+        }
+
+        private static string NormalizePolicyAgentKey(string raw)
+        {
+            string t = (raw ?? "").Trim();
+            try { var g = FindGroup(t); if (g != null) t = g.Key; } catch { }
+            return t;
+        }
+
+        private static int PolicyInt(JsonElement v, string name, int min, int max)
+        {
+            int n;
+            if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out n))
+                throw new ApiException("BAD_REQUEST", name + " 必须是整数");
+            if (n < min || n > max)
+                throw new ApiException("BAD_REQUEST", name + " 超出允许范围 " + min + "~" + max);
+            return n;
+        }
+
+        private static bool PolicyBool(JsonElement v, string name)
+        {
+            if (v.ValueKind == JsonValueKind.True) return true;
+            if (v.ValueKind == JsonValueKind.False) return false;
+            throw new ApiException("BAD_REQUEST", name + " 必须是 true 或 false");
+        }
+
+        private static string NormalizeModeArg(string raw)
+        {
+            switch ((raw ?? "").Trim().ToLowerInvariant())
+            {
+                case "normal": return "Normal";
+                case "eco": return "Eco";
+                case "ecoqos": return "EcoQos";
+                case "frozen": return "Frozen";
+                default: throw new ApiException("BAD_REQUEST", "mode 只能是 Normal / Eco / EcoQos / Frozen");
+            }
+        }
+
+        /// <summary>
+        /// Validates the whole `set` object first (all-or-nothing) and only then applies + persists it,
+        /// so a typo in one key never leaves the live policy half-updated.
+        /// </summary>
+        private static Dictionary<string, object> ApplyPolicySet(JsonElement root, string rawAgent)
+        {
+            JsonElement setEl;
+            if (!root.TryGetProperty("set", out setEl) || setEl.ValueKind != JsonValueKind.Object)
+                throw new ApiException("BAD_REQUEST", "缺少 set 对象");
+            string agentKey = string.IsNullOrWhiteSpace(rawAgent) ? null : NormalizePolicyAgentKey(rawAgent);
+            bool global = agentKey == null;
+
+            var parsed = new List<KeyValuePair<string, object>>();
+            foreach (var prop in setEl.EnumerateObject())
+            {
+                string k = prop.Name.ToLowerInvariant();
+                if (global)
+                {
+                    switch (k)
+                    {
+                        case "globalmaxleasesec": parsed.Add(new KeyValuePair<string, object>("globalMaxLeaseSec", PolicyInt(prop.Value, prop.Name, 5, 3600))); break;
+                        case "globalwakeperminute": parsed.Add(new KeyValuePair<string, object>("globalWakePerMinute", PolicyInt(prop.Value, prop.Name, 1, 600))); break;
+                        case "maxpendingtasksperagent": parsed.Add(new KeyValuePair<string, object>("maxPendingTasksPerAgent", PolicyInt(prop.Value, prop.Name, 1, 10000))); break;
+                        case "defaulttaskttlhours": parsed.Add(new KeyValuePair<string, object>("defaultTaskTtlHours", PolicyInt(prop.Value, prop.Name, 1, 168))); break;
+                        case "maxpayloadchars": parsed.Add(new KeyValuePair<string, object>("maxPayloadChars", PolicyInt(prop.Value, prop.Name, 1, 100000))); break;
+                        case "verifyagentcaller": parsed.Add(new KeyValuePair<string, object>("verifyAgentCaller", PolicyBool(prop.Value, prop.Name))); break;
+                        default: throw new ApiException("BAD_REQUEST", "未知全局策略项：" + prop.Name);
+                    }
+                }
+                else
+                {
+                    switch (k)
+                    {
+                        case "accepttasks": parsed.Add(new KeyValuePair<string, object>("acceptTasks", PolicyBool(prop.Value, prop.Name))); break;
+                        case "allowwake": parsed.Add(new KeyValuePair<string, object>("allowWake", PolicyBool(prop.Value, prop.Name))); break;
+                        case "allowdeepfreeze": parsed.Add(new KeyValuePair<string, object>("allowDeepFreeze", PolicyBool(prop.Value, prop.Name))); break;
+                        case "allowwakeothers": parsed.Add(new KeyValuePair<string, object>("allowWakeOthers", PolicyBool(prop.Value, prop.Name))); break;
+                        case "maxleasesec": parsed.Add(new KeyValuePair<string, object>("maxLeaseSec", PolicyInt(prop.Value, prop.Name, 5, 3600))); break;
+                        case "wakeperminute": parsed.Add(new KeyValuePair<string, object>("wakePerMinute", PolicyInt(prop.Value, prop.Name, 1, 600))); break;
+                        case "tasksperminute": parsed.Add(new KeyValuePair<string, object>("tasksPerMinute", PolicyInt(prop.Value, prop.Name, 1, 6000))); break;
+                        default: throw new ApiException("BAD_REQUEST", "未知 Agent 策略项：" + prop.Name);
+                    }
+                }
+            }
+            if (parsed.Count == 0) throw new ApiException("BAD_REQUEST", "set 不能为空");
+
+            var changes = new Dictionary<string, object>();
+            lock (_policyLock)
+            {
+                if (_policy.Agents == null) _policy.Agents = new Dictionary<string, AgentPolicy>();
+                if (global)
+                {
+                    foreach (var kv in parsed)
+                    {
+                        var v = kv.Value;
+                        switch (kv.Key)
+                        {
+                            case "globalMaxLeaseSec": _policy.GlobalMaxLeaseSec = (int)v; break;
+                            case "globalWakePerMinute": _policy.GlobalWakePerMinute = (int)v; break;
+                            case "maxPendingTasksPerAgent": _policy.MaxPendingTasksPerAgent = (int)v; break;
+                            case "defaultTaskTtlHours": _policy.DefaultTaskTtlHours = (int)v; break;
+                            case "maxPayloadChars": _policy.MaxPayloadChars = (int)v; break;
+                            case "verifyAgentCaller": _policy.VerifyAgentCaller = (bool)v; break;
+                        }
+                        changes[kv.Key] = v;
+                    }
+                }
+                else
+                {
+                    AgentPolicy ap = null;
+                    foreach (var kv in _policy.Agents)
+                        if (string.Equals(kv.Key, agentKey, StringComparison.OrdinalIgnoreCase)) { ap = kv.Value; agentKey = kv.Key; break; }
+                    if (ap == null)
+                    {
+                        ap = new AgentPolicy();
+                        _policy.Agents[agentKey] = ap;
+                    }
+                    foreach (var kv in parsed)
+                    {
+                        var v = kv.Value;
+                        switch (kv.Key)
+                        {
+                            case "acceptTasks": ap.AcceptTasks = (bool)v; break;
+                            case "allowWake": ap.AllowWake = (bool)v; break;
+                            case "allowDeepFreeze": ap.AllowDeepFreeze = (bool)v; break;
+                            case "allowWakeOthers": ap.AllowWakeOthers = (bool)v; break;
+                            case "maxLeaseSec": ap.MaxLeaseSec = (int)v; break;
+                            case "wakePerMinute": ap.WakePerMinute = (int)v; break;
+                            case "tasksPerMinute": ap.TasksPerMinute = (int)v; break;
+                        }
+                        changes[kv.Key] = v;
+                    }
+                }
+                try { WritePolicyLocked(); }
+                catch (Exception ex) { throw new ApiException("IO_ERROR", "策略已在内存生效但写盘失败：" + ex.Message); }
+            }
+            return changes;
+        }
+
+        internal static string Dispatch(string line, int callerPid = 0)
         {
             string cmd = "unknown", actor = "local", target = "";
             bool audit = false, ok = false;
@@ -603,6 +846,9 @@ namespace AgentSleepPod
                     if (root.ValueKind != JsonValueKind.Object) throw new ApiException("BAD_REQUEST", "请求必须是 JSON 对象");
                     cmd = GetStr(root, "cmd").ToLowerInvariant();
                     actor = NormalizeActor(GetStr(root, "actor"));
+                    // Non-local actors are verified against the OS-reported caller process before any dispatch.
+                    // Any such call is audited (even a rejected identity attempt must leave a trail).
+                    if (!IsLocal(actor) && !IdentityExemptCommands.Contains(cmd)) { audit = true; VerifyCallerIdentity(actor, callerPid); }
                     switch (cmd)
                     {
                         case "ping":
@@ -641,12 +887,12 @@ namespace AgentSleepPod
                                     time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                                     podPid = Environment.ProcessId,
                                     version = Version,
-                                    autoHostEnabled = cfg.AutoHostEnabled,
-                                    idleMinutes = cfg.IdleMinutes,
-                                    defaultAutoMode = cfg.DefaultAutoMode,
-                                    totalAgentProcs = snap.TotalAgentProcs,
-                                    limitedCount = snap.LimitedCount,
-                                    managedCount = snap.ManagedCount,
+                                    autoHostEnabled = cfg != null && cfg.AutoHostEnabled,
+                                    idleMinutes = cfg != null ? cfg.IdleMinutes : 0,
+                                    defaultAutoMode = cfg != null ? cfg.DefaultAutoMode : "",
+                                    totalAgentProcs = snap != null ? snap.TotalAgentProcs : 0,
+                                    limitedCount = snap != null ? snap.LimitedCount : 0,
+                                    managedCount = snap != null ? snap.ManagedCount : 0,
                                     agents = list
                                 });
                             }
@@ -694,6 +940,29 @@ namespace AgentSleepPod
                                 bool released = Engine.ReleaseLease(target, actor);
                                 ok = true;
                                 return OkJson(new { agent = target, released = released });
+                            }
+
+                        case "mode.set":
+                            {
+                                audit = true;
+                                target = ResolveAgentKey(GetStr(root, "agent"));
+                                CheckPermissionOrThrow(actor, "mode.set", target);
+                                string mode = NormalizeModeArg(GetStr(root, "mode"));
+                                var res = Engine.SetModeByControl(target, mode);
+                                if (res == null) throw new ApiException("AGENT_NOT_FOUND", "未找到 Agent：" + target);
+                                ok = true;
+                                detail = "mode=" + mode + " applied=" + res.Applied + (res.BlockedReason != null ? " blocked=" + res.BlockedReason : "");
+                                return OkJson(new
+                                {
+                                    agent = res.Key,
+                                    label = res.Label,
+                                    requestedMode = mode,
+                                    modeBefore = res.ModeBefore,
+                                    modeAfter = res.ModeAfter,
+                                    applied = res.Applied,
+                                    blocked = !res.Applied,
+                                    blockedReason = res.BlockedReason
+                                });
                             }
 
                         case "task.add":
@@ -824,15 +1093,34 @@ namespace AgentSleepPod
                             }
 
                         case "policy.show":
+                            return OkJson(PolicyShowObject(GetStr(root, "agent")));
+
+                        case "policy.set":
                             {
-                                var p = GetPolicy();
-                                string ag = GetStr(root, "agent");
-                                if (!string.IsNullOrWhiteSpace(ag))
+                                audit = true;
+                                string rawAgent = GetStr(root, "agent");
+                                target = string.IsNullOrWhiteSpace(rawAgent) ? "" : NormalizePolicyAgentKey(rawAgent);
+                                CheckPermissionOrThrow(actor, "policy.set", target);
+                                var changes = ApplyPolicySet(root, rawAgent);
+                                bool global = string.IsNullOrWhiteSpace(rawAgent);
+                                ok = true;
+                                detail = "scope=" + (global ? "global" : "agent:" + target) + " " + string.Join(" ", changes.Select(kv => kv.Key + "=" + kv.Value));
+                                return OkJson(new
                                 {
-                                    var ap = FindPolicy(p, ag);
-                                    return OkJson(new { agent = ag, policy = ap, globalMaxLeaseSec = p.GlobalMaxLeaseSec, globalWakePerMinute = p.GlobalWakePerMinute, maxPendingTasksPerAgent = p.MaxPendingTasksPerAgent, defaultTaskTtlHours = p.DefaultTaskTtlHours, maxPayloadChars = p.MaxPayloadChars });
-                                }
-                                return OkJson(new { globalMaxLeaseSec = p.GlobalMaxLeaseSec, globalWakePerMinute = p.GlobalWakePerMinute, maxPendingTasksPerAgent = p.MaxPendingTasksPerAgent, defaultTaskTtlHours = p.DefaultTaskTtlHours, maxPayloadChars = p.MaxPayloadChars, agents = p.Agents });
+                                    scope = global ? "global" : "agent",
+                                    agent = global ? null : target,
+                                    changed = changes,
+                                    policy = PolicyShowObject(global ? "" : target)
+                                });
+                            }
+
+                        case "policy.reload":
+                            {
+                                audit = true;
+                                CheckPermissionOrThrow(actor, "policy.reload", "");
+                                ReloadPolicyFromDisk();
+                                ok = true;
+                                return OkJson(new { reloaded = true, policy = PolicyShowObject("") });
                             }
 
                         case "notify":
@@ -900,7 +1188,7 @@ namespace AgentSleepPod
             }
             finally
             {
-                if (audit) WriteAudit(actor, cmd, target, ok, code, detail);
+                if (audit) WriteAudit(actor, cmd, target, ok, code, detail, callerPid);
             }
         }
 
@@ -1053,7 +1341,59 @@ namespace AgentSleepPod
                             req["cmd"] = "policy.show";
                             if (opts.ContainsKey("agent")) req["agent"] = Opt(opts, "agent");
                         }
-                        else { FailCli("用法：ctl policy show [--agent 名称]", asJson); return 1; }
+                        else if (sub == "reload")
+                        {
+                            req["cmd"] = "policy.reload";
+                        }
+                        else if (sub == "set")
+                        {
+                            req["cmd"] = "policy.set";
+                            string ag = Opt(opts, "agent");
+                            if (!string.IsNullOrEmpty(ag)) req["agent"] = ag;
+                            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["global-max-lease"] = "globalMaxLeaseSec",
+                                ["global-wake-per-minute"] = "globalWakePerMinute",
+                                ["max-pending"] = "maxPendingTasksPerAgent",
+                                ["default-ttl-hours"] = "defaultTaskTtlHours",
+                                ["max-payload-chars"] = "maxPayloadChars",
+                                ["verify-agent-caller"] = "verifyAgentCaller",
+                                ["accept-tasks"] = "acceptTasks",
+                                ["allow-wake"] = "allowWake",
+                                ["allow-deep-freeze"] = "allowDeepFreeze",
+                                ["allow-wake-others"] = "allowWakeOthers",
+                                ["max-lease"] = "maxLeaseSec",
+                                ["wake-per-minute"] = "wakePerMinute",
+                                ["tasks-per-minute"] = "tasksPerMinute"
+                            };
+                            var set = new Dictionary<string, object>();
+                            foreach (var kv in opts)
+                            {
+                                if (string.Equals(kv.Key, "actor", StringComparison.OrdinalIgnoreCase)) continue;
+                                if (string.Equals(kv.Key, "agent", StringComparison.OrdinalIgnoreCase)) continue;
+                                string field;
+                                if (!map.TryGetValue(kv.Key, out field)) { FailCli("未知策略项：--" + kv.Key + "（运行 ctl help 查看可用项）", asJson); return 1; }
+                                bool bv; int iv;
+                                if (bool.TryParse(kv.Value, out bv)) set[field] = bv;
+                                else if (int.TryParse(kv.Value, out iv)) set[field] = iv;
+                                else { FailCli("策略项 --" + kv.Key + " 的值必须是整数或 true/false", asJson); return 1; }
+                            }
+                            if (set.Count == 0) { FailCli("用法：ctl policy set [--agent 名称] --项 值 ...（可用项见 ctl help）", asJson); return 1; }
+                            req["set"] = set;
+                        }
+                        else { FailCli("用法：ctl policy show [--agent 名称] | ctl policy reload | ctl policy set [--agent 名称] --项 值 ...", asJson); return 1; }
+                    }
+                    break;
+                case "mode":
+                    {
+                        string sub = pos.Count > 0 ? pos[0].ToLowerInvariant() : "";
+                        if (sub != "set") { FailCli("用法：ctl mode set <agent> <Normal|Eco|EcoQos|Frozen>", asJson); return 1; }
+                        string ag = Opt(opts, "agent") ?? (pos.Count > 1 ? pos[1] : null);
+                        string md = Opt(opts, "mode") ?? (pos.Count > 2 ? pos[2] : null);
+                        if (string.IsNullOrEmpty(ag) || string.IsNullOrEmpty(md)) { FailCli("用法：ctl mode set <agent> <Normal|Eco|EcoQos|Frozen>", asJson); return 1; }
+                        req["cmd"] = "mode.set";
+                        req["agent"] = ag;
+                        req["mode"] = md;
                     }
                     break;
                 case "notify":
@@ -1207,7 +1547,30 @@ namespace AgentSleepPod
                             Console.WriteLine((JStr(data, "allowed") == "true" ? "允许" : "拒绝") + "：" + JStr(data, "reason") + "（" + JStr(data, "actor") + " → " + JStr(data, "action") + " " + JStr(data, "target") + "）");
                             break;
                         case "policy":
-                            Console.WriteLine(resp);
+                            {
+                                string sub = pos.Count > 0 ? pos[0].ToLowerInvariant() : "";
+                                if (sub == "set")
+                                {
+                                    JsonElement changed;
+                                    var parts = new List<string>();
+                                    if (data.TryGetProperty("changed", out changed) && changed.ValueKind == JsonValueKind.Object)
+                                        foreach (var prop in changed.EnumerateObject())
+                                            parts.Add(prop.Name + "=" + (prop.Value.ValueKind == JsonValueKind.String ? prop.Value.GetString() : prop.Value.GetRawText()));
+                                    string scope = JStr(data, "scope") == "agent" ? "Agent " + JStr(data, "agent") : "全局";
+                                    Console.WriteLine("已更新策略（" + scope + "）：" + string.Join(" ", parts));
+                                }
+                                else if (sub == "reload") Console.WriteLine("已从 policy.json 重新加载策略");
+                                else Console.WriteLine(resp);
+                            }
+                            break;
+                        case "mode":
+                            {
+                                bool applied = JStr(data, "applied") == "true";
+                                string line = JStr(data, "label") + "（" + JStr(data, "agent") + "）：" + JStr(data, "modeBefore") + " → " + JStr(data, "modeAfter");
+                                if (!applied && !string.IsNullOrEmpty(JStr(data, "blockedReason")))
+                                    line += "（请求 " + JStr(data, "requestedMode") + " 被拦截：" + JStr(data, "blockedReason") + "）";
+                                Console.WriteLine(line);
+                            }
                             break;
                         case "notify":
                             Console.WriteLine("通知已发送");
@@ -1244,11 +1607,19 @@ namespace AgentSleepPod
   task ack <agent> <任务ID>                   确认任务已处理
   perm check --actor 调用方 --action 动作 --target 目标
                                               权限/策略预检（不做任何副作用）
+  mode set <agent> Normal|Eco|EcoQos|Frozen     手动切换模式（受保护主界面/冻结护栏会拦截并说明原因）
   policy show [--agent 名称]                  查看生效策略
+  policy reload                               重新读取 policy.json（无需重启）
+  policy set [--agent 名称] --项 值 ...       在线修改并持久化策略（仅本机用户）
+      全局项：--global-max-lease N --global-wake-per-minute N --max-pending N --default-ttl-hours N
+              --max-payload-chars N --verify-agent-caller true|false
+      Agent 项：--accept-tasks --allow-wake --allow-deep-freeze --allow-wake-others（true|false）
+                --max-lease N --wake-per-minute N --tasks-per-minute N
   notify --message ""内容"" [--title 标题]    托盘通知（基础交互）
   show                                        打开休眠舱面板
   shutdown                                    退出休眠舱并恢复全部限制
-通用选项：--actor local|user|<agentKey>（默认取环境变量 AGENTSLEEPPOD_ACTOR，未设置则为 local）；--json 输出原始 JSON 供程序解析";
+通用选项：--actor local|user|<agentKey>（默认取环境变量 AGENTSLEEPPOD_ACTOR，未设置则为 local）；--json 输出原始 JSON 供程序解析
+身份校验：非 local 调用方必须来自所声明 Agent 的进程树（VerifyAgentCaller，默认开启）；本机用户（local）受信任";
 
         private static class CliConsole
         {

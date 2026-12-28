@@ -44,6 +44,17 @@ namespace AgentSleepPod
         public double LeaseRemainingSec;
         public string LeaseActor = "";
         public string Note = "";
+        public int[] Pids = new int[0];
+    }
+
+    public class ModeOutcome
+    {
+        public string Key = "";
+        public string Label = "";
+        public string ModeBefore = "";
+        public string ModeAfter = "";
+        public bool Applied;
+        public string BlockedReason;
     }
 
     public class WakeOutcome
@@ -883,6 +894,49 @@ namespace AgentSleepPod
             }
         }
 
+        /// <summary>
+        /// Explicit mode switch requested through the control plane (local user only, enforced by the caller).
+        /// Protected UI groups are never touched; a Frozen request goes through the same safety gates as
+        /// auto-host and is downgraded to EcoQos when blocked (Applied=false + BlockedReason is reported).
+        /// Normal resets the idle timer so the group is not immediately re-hosted on the next tick.
+        /// </summary>
+        public static ModeOutcome SetModeByControl(string target, string mode)
+        {
+            lock (_lock)
+            {
+                var g = FindGroupRt(target);
+                if (g == null) return null;
+                var res = new ModeOutcome { Key = g.Key, Label = g.Label, ModeBefore = g.Mode, ModeAfter = g.Mode };
+                if (g.IsProtectedUi)
+                {
+                    res.BlockedReason = "受保护的主界面组不参与休眠/限速";
+                    return res;
+                }
+                if (mode == "Normal")
+                {
+                    RestoreLimitsOnly(g);
+                    g.Mode = "Normal";
+                    g.ManualState = false;
+                    g.LastActive = DateTime.Now;
+                    if (_needJournalWrite) { WriteJournal(); _needJournalWrite = false; }
+                    res.Applied = true;
+                    res.ModeAfter = g.Mode;
+                    LogEvent($"控制面模式切换：{g.Label} → {ModeName(g.Mode)}。");
+                    return res;
+                }
+                bool blocked = false;
+                if (mode == "Frozen")
+                {
+                    string blk = FreezeBlockReason(g);
+                    if (blk != null) { res.BlockedReason = blk; blocked = true; }
+                }
+                ApplyModeInternal(g, mode, true, "控制面模式切换");
+                res.ModeAfter = g.Mode;
+                res.Applied = !blocked && g.Mode == mode;
+                return res;
+            }
+        }
+
         public static List<ControlGroupInfo> GetControlGroups()
         {
             lock (_lock)
@@ -902,7 +956,8 @@ namespace AgentSleepPod
                         IsProtectedUi = g.IsProtectedUi,
                         LeaseRemainingSec = g.LeaseUntil > now ? Math.Max(0, (g.LeaseUntil - now).TotalSeconds) : 0,
                         LeaseActor = g.LeaseUntil > now ? g.LeaseActor : "",
-                        Note = g.Note
+                        Note = g.Note,
+                        Pids = g.Pids.ToArray()
                     });
                 }
                 return list;

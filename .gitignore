@@ -7,3 +7,4 @@ publish/
 tests/.testdata/
 tests/.testout/
 tests/watchdog_selftest/.testdata/
+tests/.livedata/

@@ -1,4 +1,4 @@
-# Agent 休眠舱 v2（可唤醒版）
+# Agent 休眠舱 v2.1（可唤醒版）
 
 > 单文件 .NET 8 WPF · Windows 10/11 x64 · MIT License · 发布页 [Releases](../../releases)
 
@@ -51,6 +51,10 @@ $pod = "$env:LOCALAPPDATA\Programs\AgentSleepPod\AgentSleepPod.exe"
 & $pod ctl task ack Kimi <taskId> --json
 & $pod ctl perm check --actor Muse --action wake --target Kimi --json
 & $pod ctl policy show --agent Kimi --json
+& $pod ctl policy set --agent Kimi --max-lease 120 --allow-wake true --json
+& $pod ctl policy set --global-max-lease 300 --verify-agent-caller true --json
+& $pod ctl policy reload --json                # 重新读取 policy.json，无需重启
+& $pod ctl mode set Kimi Frozen --json         # 手动切模式（受保护主界面 / 冻结护栏会拦截）
 & $pod ctl notify --message "任务已入队" --json
 & $pod ctl show --json
 & $pod ctl shutdown --json
@@ -59,6 +63,8 @@ $pod = "$env:LOCALAPPDATA\Programs\AgentSleepPod\AgentSleepPod.exe"
 退出码：`0` 成功；`1` 业务错误（`FORBIDDEN / RATE_LIMITED / AGENT_NOT_FOUND / CONFLICT ...`）；`2` 休眠舱未运行。
 `--json` 返回 `{ok, code, error?, data}`。
 `--actor` 缺省时取环境变量 `AGENTSLEEPPOD_ACTOR`，未设置则为 `local`。
+`policy set` 可用项：全局 `--global-max-lease` `--global-wake-per-minute` `--max-pending` `--default-ttl-hours` `--max-payload-chars` `--verify-agent-caller`；Agent 级 `--accept-tasks` `--allow-wake` `--allow-deep-freeze` `--allow-wake-others` `--max-lease` `--wake-per-minute` `--tasks-per-minute`（完整列表见 `ctl help`）。修改先整体校验再落盘（all-or-nothing），并立即对后续请求生效。
+`mode set <agent> <Normal|Eco|EcoQos|Frozen>` 仅 `local` 可用；对受保护主界面组、或冻结护栏命中（批次 / 租约期 / 有待办 / 策略禁止）时返回 `applied=false` 与 `blockedReason`，不会硬冻。
 
 ## 核心状态与语义
 
@@ -66,7 +72,8 @@ $pod = "$env:LOCALAPPDATA\Programs\AgentSleepPod\AgentSleepPod.exe"
 - **Lease 唤醒租约**：`wake` 或 `task add` 成功后写入，期间 Tick 强制保持 `Normal`、禁止自动托管；到期自动清除并从到期时刻重新计算空闲倒计时；`release` 可提前释放。
 - **任务收件箱**：持久化到 `%APPDATA%\AgentSleepPod\tasks.json`；`task add` 先落盘再尝试唤醒，即使唤醒被限流/策略禁止，任务也不会丢（`wakeDenied` 标记）。任务过期或确认后不再计入待办（Tick 每 5 秒刷新生效计数）。
 - **限流护栏**：默认每 Agent 唤醒 4 次/分钟、全局 30 次/分钟、租约上限 300s、待办上限 200 条、任务 30 条/分钟；防止"唤醒风暴"拖垮休眠收益。
-- **深度冻结护栏**：批次（WorkBuddy MCP 常驻服务）禁止整体冻结；租约期 / 有待办 / 策略禁止时不冻结（自动降级为 EcoQos 并记录日志）。
+- **深度冻结护栏**：批次（WorkBuddy MCP 常驻服务）禁止整体冻结；租约期 / 有待办 / 策略禁止时不冻结（自动降级为 EcoQos 并记录日志）。`mode set Frozen` 走同一套护栏。
+- **调用方身份校验**（`VerifyAgentCaller`，默认开启）：非 `local` 调用方必须来自它所声明 Agent 的进程树——服务端用 `GetNamedPipeClientProcessId` 取客户端 PID，再沿父进程链判断是否落在该 Agent 进程组内（最多 12 层、带环路保护）。冒充别的 Agent 读收件箱或"以自身名义"唤醒会被 `FORBIDDEN 身份校验失败` 拒绝并写审计（含 `pid=`）。`local`/`user` 与 `ping/status/perm.check/policy.show` 不受此限。
 - **唤醒信号**：控制面租约（同步恢复后才返回）；前台激活；CPU>0.15 核或 I/O>512KB/s；未休眠家族出现新进程（快捷方式/第二实例）；策略 `AllowDeepFreeze`。
 - **崩溃兜底**：冻结前先同步落盘 `journal.json`；看门狗进程在休眠舱异常退出时读取恢复清单，`NtResumeProcess` + 还原 EcoQoS / 优先级 / 工作集上下限，并写 `watchdog.log`。正常退出会清空清单，看门狗空跑退出。
 
@@ -81,6 +88,7 @@ $pod = "$env:LOCALAPPDATA\Programs\AgentSleepPod\AgentSleepPod.exe"
   "MaxPendingTasksPerAgent": 200,
   "DefaultTaskTtlHours": 24,
   "MaxPayloadChars": 16000,
+  "VerifyAgentCaller": true,
   "Agents": {
     "Kimi": { "AcceptTasks": true, "AllowWake": true, "AllowDeepFreeze": false,
               "AllowWakeOthers": false, "MaxLeaseSec": 120, "WakePerMinute": 4, "TasksPerMinute": 30 }
@@ -90,17 +98,18 @@ $pod = "$env:LOCALAPPDATA\Programs\AgentSleepPod\AgentSleepPod.exe"
 
 - `AllowWakeOthers=true`：允许该 Agent 作为调用方唤醒/派发任务给其他 Agent（默认拒绝）。
 - `AllowDeepFreeze=false`：不允许对其实施 Frozen（自动降级 EcoQos）。
-- 策略文件仅在休眠舱启动时加载；修改后重启休眠舱生效。
+- `VerifyAgentCaller`：是否要求非 `local` 调用方来自所声明 Agent 的进程树（默认 `true`）。外部受信任编排器若确实不在 Agent 进程树里，请改用 `--actor local`，或显式关掉此项（会退回"自报身份"模式）。
+- 三种修改方式任选：`ctl policy set …`（在线、原子校验、自动落盘）、编辑 `policy.json` 后 `ctl policy reload`（热加载）、或改文件后重启休眠舱。
 
 ## 数据文件（`%APPDATA%\AgentSleepPod\`）
 
 | 文件 | 用途 |
 | --- | --- |
 | `config.json` | UI 设置（新增 `TaskWakeLeaseSec`：入队唤醒租约秒数） |
-| `policy.json` | 权限 / 租约 / 限流 / 配额策略 |
+| `policy.json` | 权限 / 租约 / 限流 / 配额 / 身份校验策略（支持热加载） |
 | `tasks.json` | 持久化任务收件箱 |
 | `journal.json` | 崩溃恢复清单（正常退出会清空） |
-| `audit.log` | 状态变更 / 权限决策审计，>2MB 轮转为 `audit.log.1` |
+| `audit.log` | 状态变更 / 权限决策 / 身份校验审计，带 `pid=<调用方进程>`，>2MB 轮转为 `audit.log.1` |
 | `watchdog.log` | 看门狗恢复记录 |
 
 ## 环境变量
@@ -117,24 +126,32 @@ $pod = "$env:LOCALAPPDATA\Programs\AgentSleepPod\AgentSleepPod.exe"
 ```powershell
 dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o publish
 
-# 1) 控制面 E2E：自起隔离实例，40 项检查，跑完自动关闭
+# 1) 控制面进程内自测（44 项，约 13s）：过期任务待办计数/清理、策略 set 持久化与热加载、
+#    身份校验、进程树匹配、审计字段；用完即弃的数据目录，不触碰真实 Agent
+dotnet run -c Release --project tests\controlplane_selftest
+
+# 2) 控制面 E2E（57 项）：自起隔离实例，跑完自动关闭
 python tests\run_tests.py
 
-# 2) 看门狗恢复自测：同进程模拟 journal 恢复（优先级 16384→32）
-cd tests\watchdog_selftest
-$env:AGENTSLEEPPOD_DATA = "$PWD\.testdata"; dotnet run -c Release
+# 3) 看门狗恢复自测：同进程模拟 journal 恢复（优先级 16384→32）
+dotnet run -c Release --project tests\watchdog_selftest
+
+# 4) 真实桌面验收（可选，7 项）：在真实 Kimi 上做一次 Frozen→wake（挂起窗口 <1s），
+#    同时确认 WorkBuddy 主界面组可见且受保护；异常也会在 finally 里强制解冻
+python tests\live_frozen_wake_acceptance.py --agent Kimi
 ```
 
-> E2E 依赖桌面会话里真实运行着 Kimi / WorkBuddy 等 Agent 进程（发现逻辑读进程列表），在无这些进程的机器上第 02、30 项会失败；CI 只做构建与 `ctl help` 冒烟。
+> - E2E 依赖桌面会话里真实运行着 Kimi / WorkBuddy / Inkstone 等 Agent 进程（发现逻辑读进程列表），无这些进程时第 02、30、49、53 项会失败；CI 跑 build + 两个自测 + `ctl help` 冒烟，不跑依赖真实 Agent 的 E2E/真实桌面验收。
+> - 真实桌面验收会短暂挂起目标 Agent（默认 `Kimi`），仅建议在本机手动运行。
 
 ## 安全模型与已知限制
 
-- 控制面管道使用 `PipeOptions.CurrentUserOnly`，仅当前 Windows 用户可连接；写操作全部写 `audit.log`（字段已做换行/长度清洗）。
-- **`--actor` 由调用方自报，不是强身份认证**：同用户下的任何进程都能声称自己是 `local` 或别的 Agent。权限矩阵的定位是"防误操作 + 防 Agent 互相乱叫醒/派任务"，不是对抗同用户恶意进程。不要让不可信代码以你的用户身份运行。
-- `shutdown / show / notify / policy.set / mode.set` 仅 `local`/`user` 可执行；其中 `policy.set`、`mode.set` 目前只在权限表里保留，没有对应的 CLI 命令（改策略请编辑 `policy.json` 后重启）。
-- 仅 Windows x64，依赖 `NtSuspendProcess` / `EcoQoS` / Job Object 等 NT 原生能力；需要 .NET 8 Desktop Runtime。
-- 真实桌面下的 Frozen→`ctl wake` 恢复与 WorkBuddy 家族可见性需在本机桌面会话里验收。
-- 策略文件修改后需重启休眠舱生效。
+- 控制面管道使用 `PipeOptions.CurrentUserOnly`，仅当前 Windows 用户可连接；写操作与所有非 `local` 调用都写 `audit.log`（字段已做换行/长度清洗，并记录 OS 提供的调用方 `pid`）。
+- **非 `local` 调用方默认做进程树身份校验**（`VerifyAgentCaller=true`）：`--actor Kimi` 只有在调用进程确实位于 Kimi 进程组内（或其子进程）时才被接受，冒充会被 `FORBIDDEN` 拒绝并留审计。注意这是"防冒充"，不是沙箱——能启动同级进程并伪造父进程链的同用户恶意程序仍可能绕过；它的目标是挡住误用与冒名顶替。
+- **`local` / `user` 仍是本机用户信任级**：同用户下的任何进程都能声称 `local` 并获得管理权限（`mode set / policy set / shutdown / notify / show`）。这是"用户即管理员"模型，不是对抗同用户恶意进程；不要让不可信代码以你的用户身份运行。
+- `policy.set / policy.reload / mode.set / shutdown / show / notify` 仅 `local`/`user` 可执行；Agent 只有自身 `wake / lease / release / task.*` 权限，跨 Agent 需显式 `AllowWakeOthers=true`。
+- 仅 Windows x64，依赖 `NtSuspendProcess` / `EcoQoS` / Job Object 等 NT 原生能力；需要 .NET 8 Desktop Runtime。未做代码签名（无证书），首次运行可能触发 SmartScreen 提示。
+- 真实桌面下的 Frozen→`ctl wake` 恢复与 WorkBuddy 家族可见性已用 `tests/live_frozen_wake_acceptance.py` 在本机验收通过（见 Releases 说明）；换机器/换 Agent 版本后建议重跑一次。
 
 ## 目录结构
 
@@ -147,7 +164,7 @@ Native.cs                Win32/NT 互操作（挂起、EcoQoS、Job、I/O、工�
 Watchdog.cs              异常退出恢复
 Models.cs                配置/策略/任务/快照模型
 MainWindow.cs            托盘与主界面
-tests/                   隔离实例 E2E 与看门狗自测
+tests/                   控制面自测 / 隔离实例 E2E / 看门狗自测 / 真实桌面验收
 ```
 
 ## License

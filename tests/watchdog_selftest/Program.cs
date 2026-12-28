@@ -8,6 +8,9 @@ class SelfTest
 {
     static int Main()
     {
+        // Never touch the real %APPDATA%\AgentSleepPod data dir from a self-test.
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AGENTSLEEPPOD_DATA")))
+            Environment.SetEnvironmentVariable("AGENTSLEEPPOD_DATA", Path.Combine(AppContext.BaseDirectory, ".selftest_data_" + Guid.NewGuid().ToString("N").Substring(0, 8)));
         var self = Process.GetCurrentProcess();
         int pid = self.Id;
         long start = self.StartTime.ToUniversalTime().Ticks;

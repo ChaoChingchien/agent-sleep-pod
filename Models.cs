@@ -45,6 +45,9 @@ namespace AgentSleepPod
         public int MaxPendingTasksPerAgent { get; set; } = 200;
         public int DefaultTaskTtlHours { get; set; } = 24;
         public int MaxPayloadChars { get; set; } = 16000;
+        // Non-local actors must come from a process inside the Agent they claim to be.
+        // Local (user) callers are trusted: they already own the same user account as the pod.
+        public bool VerifyAgentCaller { get; set; } = true;
         public Dictionary<string, AgentPolicy> Agents { get; set; } = new Dictionary<string, AgentPolicy>();
     }
 

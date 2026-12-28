@@ -75,6 +75,14 @@ namespace AgentSleepPod
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetProcessWorkingSetSizeEx(IntPtr h, IntPtr min, IntPtr max, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessWorkingSetSizeEx(IntPtr h, out IntPtr min, out IntPtr max, out uint flags);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessIoCounters(IntPtr h, out PROC_IO_COUNTERS counters);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetNamedPipeClientProcessId(IntPtr hPipe, out uint clientPid);
+
+        /// <summary>PID of the process connected to the server end of a named pipe (0 when unavailable).</summary>
+        public static int PipeClientPid(IntPtr hPipe)
+        {
+            try { uint pid; if (GetNamedPipeClientProcessId(hPipe, out pid)) return (int)pid; } catch { }
+            return 0;
+        }
         [StructLayout(LayoutKind.Sequential)]
         private struct PROC_IO_COUNTERS
         {

@@ -13,13 +13,16 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <AssemblyVersion>2.0.0.0</AssemblyVersion>
-    <FileVersion>2.0.0.0</FileVersion>
-    <InformationalVersion>2.0.0</InformationalVersion>
+    <AssemblyVersion>2.1.0.0</AssemblyVersion>
+    <FileVersion>2.1.0.0</FileVersion>
+    <InformationalVersion>2.1.0</InformationalVersion>
     <Company>Custom Tools</Company>
     <Product>Agent 休眠舱</Product>
     <Description>Agent 动态配额休眠舱</Description>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="controlplane_selftest" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Remove="tests\**" />
     <None Remove="tests\**" />

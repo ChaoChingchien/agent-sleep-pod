@@ -5,11 +5,13 @@ Usage (from the repo root, after publishing):
     set POD_EXE=publish\AgentSleepPod.exe
     python tests\run_tests.py
 
-Starts an isolated pod instance (own data dir / pipe / mutex, no autostart), runs 40 checks
-and shuts it down. Needs a desktop session with the real agent apps (Kimi / WorkBuddy / Muse...)
-installed, because group discovery reads running processes; checks 02 and 30 will fail otherwise.
+Starts an isolated pod instance (own data dir / pipe / mutex, no autostart), runs 57 checks
+and shuts it down. Needs a desktop session with the real agent apps (Kimi / WorkBuddy / Inkstone...)
+installed, because group discovery reads running processes; checks 02, 30, 49 and 53 will fail otherwise.
+Writes never touch a live group's process state: mode.set is only exercised on a protected group
+(blocked), an invalid mode, and a no-op Normal switch.
 """
-import json, os, shutil, subprocess, sys, time, io
+import json, os, re, shutil, subprocess, sys, time, io
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = os.environ.get("POD_EXE") or os.path.abspath(os.path.join(HERE, "..", "publish", "AgentSleepPod.exe"))
@@ -30,6 +32,13 @@ with io.open(os.path.join(DATA, "config.json"), "w", encoding="utf-8") as f:
         "AutoHostEnabled": False, "AutoWakeOnForeground": True, "AutoReleaseOnBusyCpu": True,
         "IdleMinutes": 3, "MemCapMb": 256, "CpuQuotaPct": 3, "DefaultAutoMode": "EcoQos",
         "StartWithWindows": False, "TaskWakeLeaseSec": 30, "Families": {}, "BatchManaged": {}
+    }, f)
+# Start with caller-identity verification off so the legacy agent-actor checks (19 etc.) can run from this
+# test script; checks 41-47 flip it on and off again through `policy set`.
+with io.open(os.path.join(DATA, "policy.json"), "w", encoding="utf-8") as f:
+    json.dump({
+        "GlobalMaxLeaseSec": 300, "GlobalWakePerMinute": 30, "MaxPendingTasksPerAgent": 200,
+        "DefaultTaskTtlHours": 24, "MaxPayloadChars": 16000, "VerifyAgentCaller": False, "Agents": {}
     }, f)
 
 pod = subprocess.Popen([EXE, "--background"], env=ENV,
@@ -64,7 +73,7 @@ for _ in range(15):
     time.sleep(1)
 
 code, d = jargs("ping")
-check("01 ping", code == 0 and d.get("ok") and d["data"]["version"] == "2.0", d)
+check("01 ping", code == 0 and d.get("ok") and d["data"]["version"] == "2.1", d)
 
 code, d = jargs("status")
 agents = {a["key"]: a for a in d.get("data", {}).get("agents", [])} if d.get("ok") else {}
@@ -185,9 +194,77 @@ check("38 policy.json created", os.path.isfile(os.path.join(DATA, "policy.json")
 audit = io.open(os.path.join(DATA, "audit.log"), encoding="utf-8").read() if os.path.isfile(os.path.join(DATA, "audit.log")) else ""
 check("39 audit records wake/task/rate-limit", "cmd=wake" in audit and "cmd=task.add" in audit and "RATE_LIMITED" in audit)
 
+# ---- v2.1: policy hot-edit, caller identity, mode.set ----
+code, d = jargs("policy", "set", "--verify-agent-caller", "true")
+check("41 policy set global verify-agent-caller", code == 0 and d.get("ok") and d["data"].get("scope") == "global"
+      and d["data"]["policy"].get("verifyAgentCaller") is True, d)
+
+code, d = jargs("task", "list", "Kimi", "--actor", "Kimi")
+check("42 non-local actor from foreign process denied by identity check", code == 1 and d.get("code") == "FORBIDDEN"
+      and "身份校验" in d.get("error", ""), d)
+
+code, d = jargs("wake", "Kimi", "--actor", "Muse", "--ttl", "10")
+check("43 foreign process cannot wake as another agent", code == 1 and d.get("code") == "FORBIDDEN"
+      and "身份校验" in d.get("error", ""), d)
+
+code, d = jargs("perm", "check", "--actor", "Kimi", "--action", "status")
+check("44 perm.check stays exempt from identity proof", code == 0 and d["data"].get("allowed") is True, d)
+
+audit_now = io.open(os.path.join(DATA, "audit.log"), encoding="utf-8").read() if os.path.isfile(os.path.join(DATA, "audit.log")) else ""
+check("45 audit records caller pid and identity denial",
+      re.search(r"actor=Muse cmd=wake target= pid=\d+ ok=0 code=FORBIDDEN", audit_now) is not None
+      and "身份校验" in audit_now and "pid=-" not in audit_now, audit_now[-300:])
+
+code, d = jargs("policy", "set", "--verify-agent-caller", "false")
+check("46 policy set disables caller verification (hot)", code == 0 and d["data"]["policy"].get("verifyAgentCaller") is False, d)
+code, d = jargs("task", "list", "Kimi", "--actor", "Kimi")
+check("47 owning agent allowed again once verification is off", code == 0 and d.get("ok") is True, d)
+
+code, d = jargs("policy", "set", "--agent", "Inkstone", "--max-lease", "120", "--wake-per-minute", "8")
+check("48 policy set agent overrides", code == 0 and d["data"].get("scope") == "agent" and d["data"].get("agent") == "Inkstone"
+      and d["data"]["policy"]["policy"].get("maxLeaseSec") == 120 and d["data"]["policy"]["policy"].get("wakePerMinute") == 8, d)
+
+code, d = jargs("wake", "Inkstone", "--ttl", "600")
+check("49 agent max-lease clamps wake ttl", code == 0 and d.get("ok") and 119 <= d["data"].get("leaseSeconds", 0) <= 120.5, d)
+jargs("release", "Inkstone")
+
+code, d = jargs("policy", "set", "--agent", "Inkstone", "--wake-per-minute", "9999")
+check("50 policy set rejects out-of-range value", code == 1 and d.get("code") == "BAD_REQUEST", d)
+code, d = jargs("policy", "set", "--nope", "1")
+check("51 policy set rejects unknown option", code == 1 and d.get("code") == "CLI_USAGE", d)
+
+pf = os.path.join(DATA, "policy.json")
+with io.open(pf, encoding="utf-8") as f:
+    pol = json.load(f)
+pol["GlobalWakePerMinute"] = 33
+with io.open(pf, "w", encoding="utf-8") as f:
+    json.dump(pol, f)
+code, d = jargs("policy", "reload")
+check("52 policy reload picks up disk edit", code == 0 and d["data"].get("reloaded") is True
+      and d["data"]["policy"].get("globalWakePerMinute") == 33, d)
+
+code, d = jargs("mode", "set", "WorkBuddy", "Frozen")
+check("53 mode set blocked on protected UI group", code == 0 and d["data"].get("applied") is False
+      and d["data"].get("blocked") is True and "受保护" in (d["data"].get("blockedReason") or "")
+      and d["data"].get("modeAfter") == "Normal", d)
+
+code, d = jargs("mode", "set", "Kimi", "Turbo")
+check("54 mode set invalid mode rejected", code == 1 and d.get("code") == "BAD_REQUEST", d)
+
+code, d = jargs("mode", "set", "Kimi", "Normal")
+check("55 mode set Normal is an accepted no-op on a normal group", code == 0 and d["data"].get("applied") is True
+      and d["data"].get("modeAfter") == "Normal", d)
+
+code, d = jargs("mode", "set", "Kimi", "Normal", "--actor", "Kimi")
+check("56 mode set denied for non-local actor", code == 1 and d.get("code") == "FORBIDDEN" and "仅本机用户" in d.get("error", ""), d)
+
+audit_now = io.open(os.path.join(DATA, "audit.log"), encoding="utf-8").read()
+check("57 audit records policy.set/reload and mode.set", "cmd=policy.set" in audit_now and "cmd=policy.reload" in audit_now
+      and "verifyAgentCaller=True" in audit_now, audit_now[-400:])
+
 # graceful shutdown
 code, d = jargs("shutdown")
-check("40 shutdown accepted", code == 0 and d.get("data", {}).get("shuttingDown") is True, d)
+check("58 shutdown accepted", code == 0 and d.get("data", {}).get("shuttingDown") is True, d)
 try:
     pod.wait(timeout=15)
 except Exception:
