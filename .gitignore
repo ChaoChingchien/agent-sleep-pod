@@ -4,3 +4,6 @@ publish/
 *.user
 .vs/
 *.log
+tests/.testdata/
+tests/.testout/
+tests/watchdog_selftest/.testdata/

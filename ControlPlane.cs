@@ -46,7 +46,8 @@ namespace AgentSleepPod
         private static readonly object _taskLock = new object();
         private static List<InboxTask> _tasks = new List<InboxTask>();
         private static readonly Dictionary<string, Queue<DateTime>> _taskHist = new Dictionary<string, Queue<DateTime>>(StringComparer.OrdinalIgnoreCase);
-        private static readonly ConcurrentDictionary<string, int> _pendingCounts = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static volatile ConcurrentDictionary<string, int> _pendingCounts = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static DateTime _lastPendingRefreshUtc = DateTime.MinValue;
 
         private static readonly object _rateLock = new object();
         private static readonly Dictionary<string, Queue<DateTime>> _wakeHist = new Dictionary<string, Queue<DateTime>>(StringComparer.OrdinalIgnoreCase);
@@ -115,10 +116,12 @@ namespace AgentSleepPod
                 using (var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true))
                 using (var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true })
                 {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
+                    while (true)
                     {
-                        if (line.Length > 1024 * 1024)
+                        string line;
+                        bool tooLong;
+                        if (!TryReadLine(reader, 1024 * 1024, out line, out tooLong)) break;
+                        if (tooLong)
                         {
                             writer.WriteLine(ErrorJson("BAD_REQUEST", "请求超过 1MB 上限", null));
                             break;
@@ -129,6 +132,31 @@ namespace AgentSleepPod
                 }
             }
             catch { }
+        }
+
+        /// <summary>Reads one line with a hard character cap so a hostile/buggy client cannot make us buffer unbounded input.</summary>
+        private static bool TryReadLine(StreamReader reader, int maxChars, out string line, out bool tooLong)
+        {
+            line = null; tooLong = false;
+            var sb = new StringBuilder();
+            while (true)
+            {
+                int c = reader.Read();
+                if (c < 0)
+                {
+                    if (sb.Length == 0) return false;
+                    line = sb.ToString();
+                    return true;
+                }
+                if (c == '\n')
+                {
+                    if (sb.Length > 0 && sb[sb.Length - 1] == '\r') sb.Length--;
+                    line = sb.ToString();
+                    return true;
+                }
+                if (sb.Length >= maxChars) { tooLong = true; line = null; return true; }
+                sb.Append((char)c);
+            }
         }
 
         private static void Log(string msg)
@@ -375,14 +403,39 @@ namespace AgentSleepPod
                 counts.TryGetValue(t.Agent, out n);
                 counts[t.Agent] = n + 1;
             }
-            _pendingCounts.Clear();
-            foreach (var kv in counts) _pendingCounts[kv.Key] = kv.Value;
+            // Publish a fresh dictionary atomically so lock-free readers never observe a half-cleared map.
+            _pendingCounts = new ConcurrentDictionary<string, int>(counts, StringComparer.OrdinalIgnoreCase);
         }
 
         private static int PendingCountLocked(string agent)
         {
             var now = DateTime.UtcNow;
             return _tasks.Count(t => !t.Acked && t.ExpiresAt > now && string.Equals(t.Agent, agent, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>
+        /// Expired-but-unacked tasks must stop counting as pending, otherwise a single timed-out task would
+        /// block auto-host and deep-freeze forever. Called from the engine tick; internally throttled.
+        /// </summary>
+        public static void RefreshPendingIfDue()
+        {
+            var now = DateTime.UtcNow;
+            if ((now - _lastPendingRefreshUtc).TotalSeconds < 5) return;
+            lock (_taskLock)
+            {
+                now = DateTime.UtcNow;
+                if ((now - _lastPendingRefreshUtc).TotalSeconds < 5) return;
+                _lastPendingRefreshUtc = now;
+                PruneTasksLocked(now);
+                RecomputePendingLocked();
+            }
+        }
+
+        private static void PruneTasksLocked(DateTime now)
+        {
+            // Keep the inbox bounded: drop expired/acked entries after 24h.
+            _tasks.RemoveAll(t => (!t.Acked && t.ExpiresAt <= now && (now - t.ExpiresAt).TotalHours > 24) ||
+                                  (t.Acked && t.AckedAt.HasValue && (now - t.AckedAt.Value).TotalHours > 24));
         }
 
         /// <summary>Lock-free read used by the engine tick (never blocks the engine).</summary>
@@ -415,8 +468,7 @@ namespace AgentSleepPod
                 }
 
                 // housekeeping: drop tasks that have been expired/acked for > 24h
-                _tasks.RemoveAll(t => (!t.Acked && t.ExpiresAt <= now && (now - t.ExpiresAt).TotalHours > 24) ||
-                                      (t.Acked && t.AckedAt.HasValue && (now - t.AckedAt.Value).TotalHours > 24));
+                PruneTasksLocked(now);
 
                 if (!string.IsNullOrEmpty(taskId))
                 {
@@ -458,10 +510,17 @@ namespace AgentSleepPod
                 Directory.CreateDirectory(ConfigStore.DataDir);
                 var fi = new FileInfo(AuditPath);
                 if (fi.Exists && fi.Length > 2 * 1024 * 1024) File.Move(AuditPath, AuditPath + ".1", true);
-                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " actor=" + actor + " cmd=" + cmd + " target=" + target + " ok=" + (ok ? "1" : "0") + " code=" + code + (string.IsNullOrEmpty(detail) ? "" : " " + detail) + "\n";
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " actor=" + Flat(actor, 80) + " cmd=" + Flat(cmd, 40) + " target=" + Flat(target, 80) + " ok=" + (ok ? "1" : "0") + " code=" + Flat(code, 40) + (string.IsNullOrEmpty(detail) ? "" : " " + Flat(detail, 400)) + "\n";
                 File.AppendAllText(AuditPath, line, new UTF8Encoding(false));
             }
             catch { }
+        }
+
+        private static string Flat(string s, int max)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = s.Replace("\r", " ").Replace("\n", " ").Replace("\t", " ");
+            return s.Length <= max ? s : s.Substring(0, max) + "…";
         }
 
         // ---------------- request dispatch ----------------
@@ -857,7 +916,9 @@ namespace AgentSleepPod
                 using (var reader = new StreamReader(client, new UTF8Encoding(false), false, 4096, true))
                 {
                     writer.WriteLine(json);
-                    return reader.ReadLine();
+                    var task = reader.ReadLineAsync();
+                    if (!task.Wait(10000)) throw new TimeoutException("控制面响应超时");
+                    return task.Result;
                 }
             }
         }
@@ -896,7 +957,8 @@ namespace AgentSleepPod
             }
 
             var req = new Dictionary<string, object>();
-            req["actor"] = Opt(opts, "actor") ?? "local";
+            string envActor = (Environment.GetEnvironmentVariable("AGENTSLEEPPOD_ACTOR") ?? "").Trim();
+            req["actor"] = Opt(opts, "actor") ?? (envActor.Length > 0 ? envActor : "local");
 
             int ttlSec;
             if (opts.TryGetValue("ttl", out var ttlStr))
@@ -1186,7 +1248,7 @@ namespace AgentSleepPod
   notify --message ""内容"" [--title 标题]    托盘通知（基础交互）
   show                                        打开休眠舱面板
   shutdown                                    退出休眠舱并恢复全部限制
-通用选项：--actor local|user|<agentKey>（默认 local）；--json 输出原始 JSON 供程序解析";
+通用选项：--actor local|user|<agentKey>（默认取环境变量 AGENTSLEEPPOD_ACTOR，未设置则为 local）；--json 输出原始 JSON 供程序解析";
 
         private static class CliConsole
         {

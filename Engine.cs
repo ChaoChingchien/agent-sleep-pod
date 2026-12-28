@@ -202,6 +202,7 @@ namespace AgentSleepPod
         {
             var all = Native.Snapshot();
             var now = DateTime.Now;
+            try { ControlPlane.RefreshPendingIfDue(); } catch { }
             double elapsed = (now - _prevSysTime).TotalSeconds;
             if (elapsed < 0.5) elapsed = 1.5;
 
