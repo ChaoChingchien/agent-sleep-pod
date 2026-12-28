@@ -26,9 +26,13 @@ jobs:
       - name: Smoke test CLI
         shell: pwsh
         run: |
-          $out = & .\publish\AgentSleepPod.exe ctl help
+          # GUI-subsystem exe: wait for exit and redirect explicitly (a bare & call returns immediately)
+          $outFile = Join-Path $env:RUNNER_TEMP "ctl_help.txt"
+          $p = Start-Process -FilePath ".\publish\AgentSleepPod.exe" -ArgumentList "ctl","help" -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile
+          if ($p.ExitCode -ne 0) { throw "ctl help exited with $($p.ExitCode)" }
+          $out = Get-Content $outFile -Raw -Encoding UTF8
           if (-not ($out -match 'ctl')) { throw "ctl help did not print usage" }
-          $out | Select-Object -First 3
+          ($out -split "`n") | Select-Object -First 3
 
       - uses: actions/upload-artifact@v4
         with:
